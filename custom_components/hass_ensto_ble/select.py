@@ -4,6 +4,7 @@ from typing import Optional
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers import device_registry as dr
 
@@ -93,8 +94,12 @@ class EnstoHeatingModeSelect(EnstoBaseEntity, SelectEntity):
         """
         # Find mode number by name
         mode_number = next(num for num, name in MODE_MAP.items() if name == option)
-        await self._manager.write_heating_mode(mode_number)
+        if not await self._manager.write_heating_mode(mode_number):
+            raise HomeAssistantError(
+                f"Could not set heating mode {option} on {self._manager.mac_address}"
+            )
         self._current_mode = option
+        self.async_write_ha_state()
 
     async def async_update(self) -> None:
         """Update heating mode."""
@@ -215,22 +220,21 @@ class EnstoExternalControlModeSelect(EnstoBaseEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         """Change external control mode."""
-        try:
-            current = await self._manager.read_force_control()
-            if current:
-                # Find mode number by name
-                mode = next(
-                    num for num, name in EXTERNAL_CONTROL_MODES.items() 
-                    if name == option
-                )
-                await self._manager.write_force_control(
-                    mode=mode,
-                    temperature=current['temperature'],
-                    temperature_offset=current['temperature_offset']
-                )
-                self._attr_current_option = option
-        except Exception as e:
-            _LOGGER.error("Failed to set external control mode: %s", e)
+        current = await self._manager.read_force_control()
+        mode = next(
+            num for num, name in EXTERNAL_CONTROL_MODES.items()
+            if name == option
+        )
+        if not current or not await self._manager.write_force_control(
+            mode=mode,
+            temperature=current['temperature'],
+            temperature_offset=current['temperature_offset']
+        ):
+            raise HomeAssistantError(
+                f"Could not set external control mode {option} on {self._manager.mac_address}"
+            )
+        self._attr_current_option = option
+        self.async_write_ha_state()
 
     async def async_update(self) -> None:
         """Update external control mode."""

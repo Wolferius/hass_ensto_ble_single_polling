@@ -662,17 +662,17 @@ class EnstoExternalControlOffsetNumber(EnstoBaseEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Update the external control temperature offset."""
-        try:
-            settings = await self._manager.read_force_control()
-            if settings:
-                await self._manager.write_force_control(
-                    mode=settings['mode'],
-                    temperature=settings['temperature'],
-                    temperature_offset=value
-                )
-                self._attr_native_value = value
-        except Exception as e:
-            _LOGGER.error("Failed to set external control offset: %s", e)
+        settings = await self._manager.read_force_control()
+        if not settings or not await self._manager.write_force_control(
+            mode=settings['mode'],
+            temperature=settings['temperature'],
+            temperature_offset=value
+        ):
+            raise HomeAssistantError(
+                f"Could not set external control offset {value} on {self._manager.mac_address}"
+            )
+        self._attr_native_value = value
+        self.async_write_ha_state()
 
     async def async_update(self) -> None:
         """Fetch new state data for the number."""

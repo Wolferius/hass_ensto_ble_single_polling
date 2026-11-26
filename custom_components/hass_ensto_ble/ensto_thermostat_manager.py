@@ -71,6 +71,11 @@ CLOCK_SYNC_RETRY_DELAY = 600
 # reads (e.g. after a change made in the UI) reuse the same connection
 SESSION_LINGER_SECONDS = 10
 
+# connect() tries this many times; pairing through a proxy fails now and then
+CONNECT_ATTEMPTS = 3
+# Seconds before the next attempt, multiplied by the attempt number (3 s, then 6 s)
+CONNECT_RETRY_DELAY = 3
+
 
 class _BleSlot:
     """Shared by all thermostats: only one of them is connected at a time."""
@@ -278,87 +283,110 @@ class EnstoThermostatManager:
             await self.release()
 
     async def connect(self) -> None:
-        """Establish connection to the device."""
-        if await self._connect_lock.acquire():
+        """Establish connection to the device, retrying a failed attempt.
+
+        Pairing through a Bluetooth proxy can fail now and then even with a valid
+        bond ("Pairing failed due to error: 82"). Polling hides this because every
+        entity read tries to connect again, but a write gets one connection only,
+        so a single failed pairing would drop it. Each attempt starts from a clean
+        link; only the last failure is logged as an error.
+        """
+        async with self._connect_lock:
             connecting = _CONNECTING.set(True)
             try:
                 if self.client and self.client.is_connected:
                     return
-
-                _LOGGER.debug("Finding device %s", self.mac_address)
-                if self.ble_source:
-                    device = self._pinned_ble_device()
-                    if not device:
-                        raise Exception(
-                            f"Device {self.mac_address} not seen by Bluetooth adapter {self.ble_source}"
-                        )
-                    if self._pinned_client is None:
-                        self._pinned_client = _pinned_client_class(self.mac_address, self.ble_source)
-                    client_class = self._pinned_client
-                    device_callback = self._pinned_ble_device
-                else:
-                    device = bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
-                    if not device:
-                        raise Exception(f"Device {self.mac_address} not found")
-                    client_class = BleakClientWithServiceCache
-                    device_callback = None
-
-                # Use bleak-retry-connector
-                _LOGGER.debug(
-                    "Device [%s]: establishing connection via %s",
-                    self.mac_address, self.ble_source or "best adapter",
-                )
-                self.client = await establish_connection(
-                    client_class, device, self.mac_address, ble_device_callback=device_callback
-                )
-                _LOGGER.debug("Device [%s]: connection established", self.mac_address)
-
-                # always pair to set encryption
-                _LOGGER.debug("Pairing with device %s", self.mac_address)
-                await self.client.pair()
-                _LOGGER.debug("Paired device %s", self.mac_address)
-
-                # Check storage first
-                stored_id = await self.read_device_info()
-                
-                if stored_id is None:
-                    # No stored ID, need to get factory_reset_id from device
-                    _LOGGER.info("No stored Factory Reset ID found, attempting pairing...")
-                        
-                    # Get Factory Reset ID from device
+                for attempt in range(1, CONNECT_ATTEMPTS + 1):
                     try:
-                        device_id = await self.read_factory_reset_id()
-                        if device_id:
-                            _LOGGER.info("Got Factory Reset ID from device")
-                            await self.write_device_info(self.mac_address, device_id)
-                            stored_id = device_id
-                        else:
-                            raise Exception("Could not get Factory Reset ID from device")
+                        await self._connect_once()
+                        if attempt > 1:
+                            _LOGGER.debug(
+                                "Device [%s]: connected on attempt %d/%d",
+                                self.mac_address, attempt, CONNECT_ATTEMPTS,
+                            )
+                        return
                     except Exception as e:
-                        _LOGGER.error("Error reading Factory Reset ID from device: %s", e)
-                        raise
-                
-                # Write Factory Reset ID to device
-                await self.write_factory_reset_id(stored_id)
-                
-                # Read and store model number and device name after successful connection
-                self.model_number = await self.read_model_number()
-                self.device_name = await self.read_device_name()
-                
-                _LOGGER.info("Successfully verified Factory Reset ID and read model number")
-                self.connected_at = time.monotonic()
-
-            except Exception as e:
-                _LOGGER.error("Failed to connect to %s: %s", self.mac_address, str(e))
-                # Drop a link that came up before pairing or the ID write failed,
-                # so it does not hold an adapter or proxy connection slot
-                await self._disconnect()
-                raise
+                        # Drop a link that came up before pairing or the ID write failed,
+                        # so it does not hold an adapter or proxy connection slot
+                        await self._disconnect()
+                        if attempt == CONNECT_ATTEMPTS:
+                            _LOGGER.error(
+                                "Failed to connect to %s after %d attempts: %s",
+                                self.mac_address, CONNECT_ATTEMPTS, e,
+                            )
+                            raise
+                        _LOGGER.debug(
+                            "Device [%s]: connect attempt %d/%d failed: %s",
+                            self.mac_address, attempt, CONNECT_ATTEMPTS, e,
+                        )
+                        await asyncio.sleep(CONNECT_RETRY_DELAY * attempt)
             finally:
                 _CONNECTING.reset(connecting)
-                self._connect_lock.release()
+
+    async def _connect_once(self) -> None:
+        """Make one connection attempt: connect, pair and verify the Factory Reset ID."""
+        _LOGGER.debug("Finding device %s", self.mac_address)
+        if self.ble_source:
+            device = self._pinned_ble_device()
+            if not device:
+                raise Exception(
+                    f"Device {self.mac_address} not seen by Bluetooth adapter {self.ble_source}"
+                )
+            if self._pinned_client is None:
+                self._pinned_client = _pinned_client_class(self.mac_address, self.ble_source)
+            client_class = self._pinned_client
+            device_callback = self._pinned_ble_device
         else:
-            raise Exception("Already connecting")
+            device = bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
+            if not device:
+                raise Exception(f"Device {self.mac_address} not found")
+            client_class = BleakClientWithServiceCache
+            device_callback = None
+
+        # Use bleak-retry-connector
+        _LOGGER.debug(
+            "Device [%s]: establishing connection via %s",
+            self.mac_address, self.ble_source or "best adapter",
+        )
+        self.client = await establish_connection(
+            client_class, device, self.mac_address, ble_device_callback=device_callback
+        )
+        _LOGGER.debug("Device [%s]: connection established", self.mac_address)
+
+        # always pair to set encryption
+        _LOGGER.debug("Pairing with device %s", self.mac_address)
+        await self.client.pair()
+        _LOGGER.debug("Paired device %s", self.mac_address)
+
+        # Check storage first
+        stored_id = await self.read_device_info()
+        
+        if stored_id is None:
+            # No stored ID, need to get factory_reset_id from device
+            _LOGGER.info("No stored Factory Reset ID found, attempting pairing...")
+                
+            # Get Factory Reset ID from device
+            try:
+                device_id = await self.read_factory_reset_id()
+                if device_id:
+                    _LOGGER.info("Got Factory Reset ID from device")
+                    await self.write_device_info(self.mac_address, device_id)
+                    stored_id = device_id
+                else:
+                    raise Exception("Could not get Factory Reset ID from device")
+            except Exception as e:
+                _LOGGER.error("Error reading Factory Reset ID from device: %s", e)
+                raise
+        
+        # Write Factory Reset ID to device
+        await self.write_factory_reset_id(stored_id)
+        
+        # Read and store model number and device name after successful connection
+        self.model_number = await self.read_model_number()
+        self.device_name = await self.read_device_name()
+        
+        _LOGGER.info("Successfully verified Factory Reset ID and read model number")
+        self.connected_at = time.monotonic()
 
     def _pinned_ble_device(self):
         """Return this device as seen by the configured adapter, or None."""
@@ -430,10 +458,16 @@ class EnstoThermostatManager:
 
         try:
             async with self.session():
-                return await self._ble_write_connected(uuid, data, name)
+                written = await self._ble_write_connected(uuid, data, name)
         except Exception as e:
             _LOGGER.error("Could not connect to write %s: %s", name, e)
             return False
+        if written and self.sequential and not _CONNECTING.get():
+            # Sequential-mode entities don't poll, so Home Assistant would show the
+            # old value until the next scheduled refresh. Make this device due now:
+            # the update loop re-reads all its entities within UPDATE_TICK.
+            self.next_refresh = 0.0
+        return written
 
     async def _ble_write_connected(self, uuid: str, data: bytes | bytearray, name: str) -> bool:
         """Write a characteristic over the connection held by the current session."""
